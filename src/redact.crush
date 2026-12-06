@@ -1,9 +1,14 @@
-// redact.crush — print a text file to stdout with secret shapes
-// replaced by `[REDACTED]`.
+// redact.crush — print text to stdout with secret shapes replaced
+// by `[REDACTED]`.
 //
 // Usage:
-//   redact <file>    print the file with secrets redacted
-//   redact --help    this message
+//   redact <file>                  print the file with secrets redacted
+//   redact -                       read stdin, print redacted
+//   redact                         same as `redact -` (no file = stdin)
+//   redact --words <file> <input> also mask whole words from a word list
+//   redact --check [input]         report what would be masked, exit 1
+//                                  if anything would be, else exit 0
+//   redact --help                  this message
 //
 // Patterns (see README.md for the full list): email addresses;
 // `Bearer <token>` (also covers `Authorization: Bearer <token>` — the
@@ -12,17 +17,22 @@
 // `-----BEGIN ... PRIVATE KEY-----` blocks (whole block, one marker);
 // assignments `password|secret|token|api_key|api-key = "value"` (or
 // `key: "value"`) with the value redacted and the key kept; long hex
-// strings (32+ hex chars). Applied in that order — specific before
-// general, assignments before tokens so a quoted token value redacts
-// as an assignment.
+// strings (32+ hex chars); whole words from `--words` (see
+// `redact_words`). Applied in that order — specific before general,
+// assignments before tokens so a quoted token value redacts as an
+// assignment.
 //
 // Capabilities needed (see `crush-run caps`):
 //   --fs: fs.exists, fs.read
-//   io.print is ambient. No network, no other grants.
-// Note: errors print to stdout (0.13.0 has no stderr print); the
-// non-zero exit is what marks a failure.
+//   io.print and io.read_line are ambient. No network, no other
+//   grants. Note: errors print to stdout (0.13.0 has no stderr
+//   print); the non-zero exit is what marks a failure.
+// Stdin: `io.read_line()` reads one line, trimmed of its newline,
+// and returns null on EOF — verified live on crush-run 0.13.0.
+// (The local-crush skill's "no stdin / io.read not in the runtime"
+// note is stale: io.read and io.read_line are ambient in 0.13.0.)
 
-import text { regex_compile, regex_replace, repeat, split, join, starts_with, contains }
+import text { regex_compile, regex_replace, repeat, split, join, starts_with, contains, trim }
 
 // Replace every match of `pat` in `text` with `repl` ($1-$9 backrefs
 // in repl are expanded by the text-crush engine).
@@ -87,13 +97,151 @@ pub fn redact_hex(text) {
     return replace_with(pat, text, "[REDACTED]")
 }
 
-// Full pipeline, specific before general.
-pub fn redact_text(text) {
-    let out = redact_pem(text)
-    out = redact_assignments(out)
+// Is `ch` (a one-char string) a word char? [A-Za-z0-9_]. Anything
+// else splits words: hyphens, dots, spaces, punctuation.
+fn is_word_char(ch) {
+    let c = conv.ord(ch)
+    if c >= 48 && c <= 57 {
+        return true
+    }
+    if c >= 65 && c <= 90 {
+        return true
+    }
+    if c >= 97 && c <= 122 {
+        return true
+    }
+    if c == 95 {
+        return true
+    }
+    return false
+}
+
+fn word_in_list(word, words) {
+    let i = 0
+    while i < len(words) {
+        if words[i] == word {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Redact whole words from `words`, walking the text char by char:
+// a word is a maximal run of [A-Za-z0-9_], and only a whole word
+// equal to a list entry is masked. Substrings never match ("malice"
+// is untouched by "alice"; "alice2" is untouched), and adjacent
+// repeats both match ("falcon falcon" -> "[REDACTED] [REDACTED]").
+// Case-sensitive. A list entry that is not a single word (it
+// contains a space or punctuation) can never equal a token, so it
+// never matches — that is the rule, not a special case.
+pub fn redact_words(text, words) {
+    let out = ""
+    let cur = ""
+    let i = 0
+    while i < len(text) {
+        let ch = str.char_at(text, i)
+        if is_word_char(ch) {
+            cur = cur + ch
+        } else {
+            if cur != "" {
+                if word_in_list(cur, words) {
+                    out = out + "[REDACTED]"
+                } else {
+                    out = out + cur
+                }
+                cur = ""
+            }
+            out = out + ch
+        }
+        i = i + 1
+    }
+    if cur != "" {
+        if word_in_list(cur, words) {
+            out = out + "[REDACTED]"
+        } else {
+            out = out + cur
+        }
+    }
+    return out
+}
+
+// Parse a word-list file: one word per line. Blank lines and lines
+// starting with `#` are ignored; other lines are trimmed.
+pub fn parse_words(text) {
+    let lines = split(text, str.chr(10))
+    let out = []
+    let i = 0
+    while i < len(lines) {
+        let w = trim(lines[i])
+        if w != "" && starts_with(w, "#") == false {
+            out.push(w)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// The line-scoped pipeline: everything except PEM, which is the
+// only multi-line stage. Applied to a whole text it is identical to
+// the v1 pipeline minus PEM; applied to one line it is exactly what
+// that line contributes.
+pub fn redact_line(text, words) {
+    let out = redact_assignments(text)
     out = redact_tokens(out)
     out = redact_emails(out)
+    out = redact_words(out, words)
     out = redact_hex(out)
+    return out
+}
+
+// Full pipeline, specific before general. No word list: v1 behavior.
+pub fn redact_text(text) {
+    return redact_line(redact_pem(text), [])
+}
+
+// Full pipeline with a word list.
+pub fn redact_text_words(text, words) {
+    return redact_line(redact_pem(text), words)
+}
+
+// Read all of stdin, one line at a time (io.read_line returns null
+// on EOF; a blank line is ""). Returns "" on empty stdin.
+pub fn read_all_stdin() {
+    let lines = []
+    let line = io.read_line()
+    while line != null {
+        lines.push(line)
+        line = io.read_line()
+    }
+    return join(lines, str.chr(10))
+}
+
+// True when the full pipeline would change anything.
+pub fn would_mask(text, words) {
+    return redact_text_words(text, words) != text
+}
+
+// True when the text contains a PEM private-key block.
+pub fn has_pem_block(text) {
+    return redact_pem(text) != text
+}
+
+// One [line_no, redacted_line] pair per line the line-scoped
+// pipeline would change. Line numbers are 1-based and match the
+// input. PEM blocks are NOT attributed here (they span lines) —
+// report those with has_pem_block instead.
+pub fn find_masked_lines(text, words) {
+    let lines = split(text, str.chr(10))
+    let out = []
+    let i = 0
+    while i < len(lines) {
+        let red = redact_line(lines[i], words)
+        if red != lines[i] {
+            out.push([i + 1, red])
+        }
+        i = i + 1
+    }
     return out
 }
 
@@ -123,46 +271,110 @@ fn split_lines(text) {
 }
 
 fn print_usage() {
-    io.print("usage: redact <file>")
-    io.print("  redact secrets.txt   print the file with secrets redacted")
-    io.print("  redact --help        this message")
+    io.print("usage: redact [--words <file>] [--check] [<file>|-]")
+    io.print("  redact secrets.txt            print the file with secrets redacted")
+    io.print("  redact -                      read stdin, print redacted")
+    io.print("  redact                        same as `redact -` (no file = stdin)")
+    io.print("  redact --words names.txt f    also mask whole words from names.txt")
+    io.print("  redact --check f              report what would be masked, exit 1 if any")
+    io.print("  redact --help                 this message")
     return 0
+}
+
+fn run_check(text, words) {
+    if would_mask(text, words) == false {
+        io.print("redact --check: clean")
+        sys.exit(0)
+    }
+    let hits = find_masked_lines(text, words)
+    let n = len(hits)
+    let j = 0
+    while j < len(hits) {
+        let h = hits[j]
+        io.print("line " + h[0] + ": " + h[1])
+        j = j + 1
+    }
+    if has_pem_block(text) {
+        io.print("pem: private-key block would be masked")
+        n = n + 1
+    }
+    io.print("redact --check: " + n + " hit(s) would be masked")
+    sys.exit(1)
 }
 
 fn main() {
     let args = sys.args()
-    if len(args) == 0 {
-        io.print("redact: error: missing <file>")
-        print_usage()
-        sys.exit(1)
-    }
-    if args[0] == "--help" {
-        print_usage()
-        sys.exit(0)
-    }
-    if str.starts_with(args[0], "-") {
-        io.print("redact: error: unknown option: " + args[0])
-        print_usage()
-        sys.exit(1)
-    }
-    if len(args) > 1 {
-        io.print("redact: error: too many arguments")
-        print_usage()
-        sys.exit(1)
-    }
-    let file = args[0]
-    // Note: fs.exists returns 1/0 (int), not a bool — `== false`
-    // never matches it. Use `!` for the existence guard.
-    if !fs.exists(file) {
-        io.print("redact: error: no such file: " + file)
-        sys.exit(1)
-    }
-    let text = fs.read(file)
-    let lines = split_lines(redact_text(text))
+    let words_file = ""
+    let check = false
+    let input = ""
+    let input_set = false
     let i = 0
-    while i < len(lines) {
-        io.print(lines[i])
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" {
+            print_usage()
+            sys.exit(0)
+        } else if a == "--check" {
+            check = true
+        } else if a == "--words" {
+            if i + 1 >= len(args) {
+                io.print("redact: error: --words needs a file")
+                print_usage()
+                sys.exit(1)
+            }
+            words_file = args[i + 1]
+            i = i + 1
+        } else if a == "-" {
+            if input_set {
+                io.print("redact: error: too many arguments")
+                print_usage()
+                sys.exit(1)
+            }
+            input = "-"
+            input_set = true
+        } else if str.starts_with(a, "-") {
+            io.print("redact: error: unknown option: " + a)
+            print_usage()
+            sys.exit(1)
+        } else {
+            if input_set {
+                io.print("redact: error: too many arguments")
+                print_usage()
+                sys.exit(1)
+            }
+            input = a
+            input_set = true
+        }
         i = i + 1
+    }
+    let words = []
+    if words_file != "" {
+        // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+        // never matches it. Use `!` for the existence guard.
+        if !fs.exists(words_file) {
+            io.print("redact: error: no such word list: " + words_file)
+            sys.exit(1)
+        }
+        words = parse_words(fs.read(words_file))
+    }
+    let text = ""
+    if input_set && input != "-" {
+        if !fs.exists(input) {
+            io.print("redact: error: no such file: " + input)
+            sys.exit(1)
+        }
+        text = fs.read(input)
+    } else {
+        text = read_all_stdin()
+    }
+    if check {
+        run_check(text, words)
+    }
+    let lines = split_lines(redact_text_words(text, words))
+    let k = 0
+    while k < len(lines) {
+        io.print(lines[k])
+        k = k + 1
     }
     return 0
 }

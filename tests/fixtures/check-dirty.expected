@@ -1,0 +1,3 @@
+line 1: contact [REDACTED]
+line 3: token [REDACTED]
+redact --check: 2 hit(s) would be masked

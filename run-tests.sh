@@ -18,6 +18,12 @@ run_redact() {
     "$CRUSH_RUN" run -L "$TEXT_SRC" --fs --fs-root "$ROOT" --max-steps 50000000 "$ROOT/src/redact.crush" -- "$@" < /dev/null
 }
 
+# Like run_redact, but feeds $1 on stdin instead of /dev/null.
+run_redact_stdin() {
+    local input="$1"; shift
+    printf '%s' "$input" | "$CRUSH_RUN" run -L "$TEXT_SRC" --fs --fs-root "$ROOT" --max-steps 50000000 "$ROOT/src/redact.crush" -- "$@"
+}
+
 echo "=== 1. Capability audit on src/redact.crush ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$TEXT_SRC" "$ROOT/src/redact.crush")"
 echo "$CAPS_OUT"
@@ -48,6 +54,42 @@ diff /tmp/redact-out.txt "$ROOT/tests/fixtures/mixed.expected" \
     || fail "mixed.txt output differs from expected"
 echo "OK: mixed.txt redacted exactly"
 
+run_redact --words tests/fixtures/words.txt tests/fixtures/names.txt > /tmp/redact-out.txt
+diff /tmp/redact-out.txt "$ROOT/tests/fixtures/names.expected" \
+    || fail "--words output differs from expected"
+echo "OK: --words masks whole words from the list"
+
+if run_redact --words tests/fixtures/nope.txt tests/fixtures/clean.txt > /tmp/redact-out.txt 2>&1; then
+    fail "missing word list must exit 1"
+fi
+grep -qF "no such word list" /tmp/redact-out.txt || fail "missing word list must say so"
+echo "OK: missing word list exits 1"
+
+if run_redact --words > /tmp/redact-out.txt 2>&1; then
+    fail "--words with no file must exit 1"
+fi
+grep -qF -- "--words needs a file" /tmp/redact-out.txt || fail "--words with no file must say so"
+echo "OK: --words with no file exits 1"
+
+if run_redact --check tests/fixtures/check-clean.txt > /tmp/redact-out.txt 2>&1; then
+    echo "OK: --check on clean input exits 0"
+else
+    fail "--check on clean input must exit 0"
+fi
+grep -qF "redact --check: clean" /tmp/redact-out.txt || fail "--check clean must say so"
+
+run_redact --check tests/fixtures/check-dirty.txt > /tmp/redact-out.txt 2>&1 \
+    && fail "--check on dirty input must exit 1"
+diff /tmp/redact-out.txt "$ROOT/tests/fixtures/check-dirty.expected" \
+    || fail "--check report differs from expected"
+echo "OK: --check on dirty input exits 1 with the per-hit report"
+
+run_redact --check --words tests/fixtures/words.txt tests/fixtures/check-words.txt > /tmp/redact-out.txt 2>&1 \
+    && fail "--check --words on dirty input must exit 1"
+diff /tmp/redact-out.txt "$ROOT/tests/fixtures/check-words.expected" \
+    || fail "--check --words report differs from expected"
+echo "OK: --check --words exits 1 with the per-hit report"
+
 if run_redact tests/fixtures/nope.txt > /tmp/redact-out.txt 2>&1; then
     fail "missing file must exit 1"
 fi
@@ -62,6 +104,54 @@ if run_redact tests/fixtures/clean.txt extra > /tmp/redact-out.txt 2>&1; then
     fail "too many arguments must exit 1"
 fi
 echo "OK: too many arguments exits 1"
+
+if run_redact --nope > /tmp/redact-out.txt 2>&1; then
+    fail "unknown option must exit 1"
+fi
+grep -qF "unknown option" /tmp/redact-out.txt || fail "unknown option must say so"
+echo "OK: unknown option exits 1"
+
+echo ""
+echo "=== 3b. stdin tests (piped input) ==="
+run_redact_stdin 'contact alice@example.com
+clean line
+' - > /tmp/redact-out.txt
+printf 'contact [REDACTED]\nclean line\n' > /tmp/redact-expected.txt
+diff /tmp/redact-out.txt /tmp/redact-expected.txt \
+    || fail "stdin with - must redact exactly"
+echo "OK: stdin with - redacts exactly"
+
+run_redact_stdin 'contact alice@example.com
+clean line
+' > /tmp/redact-out.txt
+diff /tmp/redact-out.txt /tmp/redact-expected.txt \
+    || fail "stdin with no file arg must redact exactly"
+echo "OK: stdin with no file arg redacts exactly"
+
+run_redact_stdin 'the falcon flies
+' --words tests/fixtures/words.txt - > /tmp/redact-out.txt
+printf 'the [REDACTED] flies\n' > /tmp/redact-expected.txt
+diff /tmp/redact-out.txt /tmp/redact-expected.txt \
+    || fail "stdin with --words must redact exactly"
+echo "OK: stdin with --words redacts exactly"
+
+run_redact_stdin 'contact alice@example.com
+' --check - > /tmp/redact-out.txt 2>&1 \
+    && fail "--check on dirty stdin must exit 1"
+grep -qF "line 1: contact [REDACTED]" /tmp/redact-out.txt \
+    || fail "--check on dirty stdin must report line 1"
+echo "OK: --check on dirty stdin exits 1 with the report"
+
+run_redact_stdin 'clean line
+' --check > /tmp/redact-out.txt 2>&1 \
+    || fail "--check on clean stdin must exit 0"
+grep -qF "redact --check: clean" /tmp/redact-out.txt \
+    || fail "--check on clean stdin must say so"
+echo "OK: --check on clean stdin exits 0"
+
+run_redact_stdin '' > /tmp/redact-out.txt
+test ! -s /tmp/redact-out.txt || fail "empty stdin must print nothing"
+echo "OK: empty stdin prints nothing"
 
 echo ""
 echo "=== 4. crush-pkg check ==="

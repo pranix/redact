@@ -1,14 +1,22 @@
-import redact { redact_text, redact_pem, redact_assignments, redact_tokens, redact_emails, redact_hex }
+import redact { redact_text, redact_text_words, redact_line, redact_pem, redact_assignments, redact_tokens, redact_emails, redact_hex, redact_words, parse_words, would_mask, has_pem_block, find_masked_lines, read_all_stdin }
 import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
 
 fn main() {
     let s = suite_new("redact.crush", "tests/test_redact.crush")
     suite_covers(s, "redact_text")
+    suite_covers(s, "redact_text_words")
+    suite_covers(s, "redact_line")
     suite_covers(s, "redact_pem")
     suite_covers(s, "redact_assignments")
     suite_covers(s, "redact_tokens")
     suite_covers(s, "redact_emails")
     suite_covers(s, "redact_hex")
+    suite_covers(s, "redact_words")
+    suite_covers(s, "parse_words")
+    suite_covers(s, "would_mask")
+    suite_covers(s, "has_pem_block")
+    suite_covers(s, "find_masked_lines")
+    suite_covers(s, "read_all_stdin")
 
     suite_test(s, "emails: redacted, plain text untouched", || {
         assert_eq(redact_emails("contact alice@example.com now"), "contact [REDACTED] now", "one email")
@@ -62,6 +70,55 @@ fn main() {
         assert_eq(redact_text("clean line" + nl + "another clean line"), "clean line" + nl + "another clean line", "clean multi-line passthrough")
         let doc = "-----BEGIN PRIVATE KEY-----" + nl + "0123456789abcdef0123456789abcdef" + nl + "-----END PRIVATE KEY-----"
         assert_eq(redact_text(doc), "[REDACTED]", "pem body not double-redacted")
+    })
+
+    suite_test(s, "words: whole words only, never substrings", || {
+        assert_eq(redact_words("the falcon flies", ["falcon"]), "the [REDACTED] flies", "whole word masked")
+        assert_eq(redact_words("malice aforethought", ["alice"]), "malice aforethought", "substring of a larger word untouched")
+        assert_eq(redact_words("alice2 and alice-x", ["alice"]), "alice2 and [REDACTED]-x", "trailing digit blocks, hyphen splits")
+        assert_eq(redact_words("Falcon flies", ["falcon"]), "Falcon flies", "case-sensitive")
+        assert_eq(redact_words("falcon falcon", ["falcon"]), "[REDACTED] [REDACTED]", "adjacent repeats both match")
+        assert_eq(redact_words("falcon, vstar; meridian.", ["falcon", "vstar", "meridian"]), "[REDACTED], [REDACTED]; [REDACTED].", "punctuation splits")
+        assert_eq(redact_words("clean text", ["falcon"]), "clean text", "clean passthrough")
+        assert_eq(redact_words("falcon flies", []), "falcon flies", "empty word list is a no-op")
+    })
+
+    suite_test(s, "words: parse_words skips comments and blanks", || {
+        let words = parse_words("falcon\n# a comment\n\nvstar\n  meridian  \n")
+        assert_eq(len(words), 3, "three words")
+        assert_eq(words[0], "falcon", "first word")
+        assert_eq(words[1], "vstar", "second word")
+        assert_eq(words[2], "meridian", "trimmed third word")
+        assert_eq(len(parse_words("")), 0, "empty file, no words")
+        assert_eq(len(parse_words("# only a comment\n")), 0, "comment-only file, no words")
+    })
+
+    suite_test(s, "words: pipeline with a word list", || {
+        assert_eq(redact_text_words("password = \"falcon\" and falcon flies", ["falcon"]), "password = \"[REDACTED]\" and [REDACTED] flies", "assignment wins, bare word masked")
+        assert_eq(redact_text_words("falcon flies", ["falcon"]), "[REDACTED] flies", "word masked in pipeline")
+        assert_eq(redact_text("falcon flies"), "falcon flies", "no word list, v1 behavior unchanged")
+        assert_eq(redact_line("falcon flies", ["falcon"]), "[REDACTED] flies", "line pipeline masks words")
+    })
+
+    suite_test(s, "check: would_mask, has_pem_block, find_masked_lines", || {
+        let nl = str.chr(10)
+        assert_eq(would_mask("clean text", []), false, "clean is clean")
+        assert_eq(would_mask("a@b.co", []), true, "email would mask")
+        assert_eq(would_mask("falcon", ["falcon"]), true, "word would mask")
+        assert_eq(has_pem_block("plain text"), false, "no pem block")
+        let doc = "before" + nl + "-----BEGIN PRIVATE KEY-----" + nl + "MIIEowIBAAKCAQEA" + nl + "-----END PRIVATE KEY-----" + nl + "after"
+        assert_eq(has_pem_block(doc), true, "pem block found")
+        let hits = find_masked_lines("clean" + nl + "a@b.co" + nl + "more clean" + nl + "falcon" + nl, ["falcon"])
+        assert_eq(len(hits), 2, "two masked lines")
+        assert_eq(hits[0][0], 2, "first hit is line 2")
+        assert_eq(hits[0][1], "[REDACTED]", "first hit redacted")
+        assert_eq(hits[1][0], 4, "second hit is line 4")
+        assert_eq(hits[1][1], "[REDACTED]", "second hit redacted")
+        assert_eq(len(find_masked_lines("clean" + nl + "also clean", [])), 0, "clean text, no hits")
+    })
+
+    suite_test(s, "stdin: read_all_stdin returns empty on EOF", || {
+        assert_eq(read_all_stdin(), "", "empty stdin reads as empty string")
     })
 
     suite_run(s, "redact", "")
