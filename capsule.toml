@@ -1,0 +1,16 @@
+[capsule]
+name        = "redact"
+version     = "0.1.0"
+description = "Print a text file to stdout with secret shapes replaced by [REDACTED] (emails, bearer/GitHub/AWS tokens, private-key blocks, assignment values, long hex) — a small Crush CLI on the text-crush regex engine."
+entry       = "src/redact.crush"
+language    = "crush"
+category    = "cli"
+
+[capabilities]
+required = ["fs.exists", "fs.read"]
+optional = []
+
+[[dependencies]]
+name = "text"
+git  = "https://github.com/pranix/text-crush"
+tag  = "v0.1.0"

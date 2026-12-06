@@ -1,0 +1,68 @@
+import redact { redact_text, redact_pem, redact_assignments, redact_tokens, redact_emails, redact_hex }
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
+
+fn main() {
+    let s = suite_new("redact.crush", "tests/test_redact.crush")
+    suite_covers(s, "redact_text")
+    suite_covers(s, "redact_pem")
+    suite_covers(s, "redact_assignments")
+    suite_covers(s, "redact_tokens")
+    suite_covers(s, "redact_emails")
+    suite_covers(s, "redact_hex")
+
+    suite_test(s, "emails: redacted, plain text untouched", || {
+        assert_eq(redact_emails("contact alice@example.com now"), "contact [REDACTED] now", "one email")
+        assert_eq(redact_emails("a@b.co and c@d.org"), "[REDACTED] and [REDACTED]", "two emails")
+        assert_eq(redact_emails("no secrets here"), "no secrets here", "clean passthrough")
+        assert_eq(redact_emails("user+tag@mail.example-domain.com"), "[REDACTED]", "plus and hyphen in address")
+    })
+
+    suite_test(s, "tokens: bearer, ghp, github_pat, AKIA", || {
+        assert_eq(redact_tokens("Authorization: Bearer abc123.XYZ-9"), "Authorization: [REDACTED]", "bearer header, name kept")
+        assert_eq(redact_tokens("token Bearer xyz"), "token [REDACTED]", "bare bearer")
+        assert_eq(redact_tokens("tok ghp_AbC123xYz"), "tok [REDACTED]", "ghp token")
+        assert_eq(redact_tokens("tok github_pat_11ABC_abcDEF123"), "tok [REDACTED]", "github_pat token")
+        assert_eq(redact_tokens("key AKIAIOSFODNN7EXAMPLE here"), "key [REDACTED] here", "AKIA key")
+        assert_eq(redact_tokens("nothing secret"), "nothing secret", "clean passthrough")
+    })
+
+    suite_test(s, "assignments: key and separator kept, value redacted", || {
+        assert_eq(redact_assignments("password = \"hunter2\""), "password = \"[REDACTED]\"", "equals with spaces")
+        assert_eq(redact_assignments("password=\"hunter2\""), "password=\"[REDACTED]\"", "equals without spaces")
+        assert_eq(redact_assignments("api_key: \"abc123\""), "api_key: \"[REDACTED]\"", "colon form")
+        assert_eq(redact_assignments("api-key = \"abc\""), "api-key = \"[REDACTED]\"", "hyphenated key")
+        assert_eq(redact_assignments("secret = \"s\" and token = \"t\""), "secret = \"[REDACTED]\" and token = \"[REDACTED]\"", "two assignments")
+        assert_eq(redact_assignments("password = hunter2"), "password = hunter2", "unquoted value untouched")
+        assert_eq(redact_assignments("username = \"alice\""), "username = \"alice\"", "non-secret key untouched")
+    })
+
+    suite_test(s, "hex: 32+ redacted, 31 untouched", || {
+        assert_eq(redact_hex("sha 0123456789abcdef0123456789abcdef done"), "sha [REDACTED] done", "exactly 32")
+        assert_eq(redact_hex("sha 0123456789abcdef0123456789abcdef0123 done"), "sha [REDACTED] done", "longer than 32")
+        assert_eq(redact_hex("short 0123456789abcdef0123456789abcde done"), "short 0123456789abcdef0123456789abcde done", "31 untouched")
+        assert_eq(redact_hex("no hex here"), "no hex here", "clean passthrough")
+    })
+
+    suite_test(s, "pem: whole block becomes one marker", || {
+        let nl = str.chr(10)
+        let doc = "before" + nl + "-----BEGIN RSA PRIVATE KEY-----" + nl + "MIIEowIBAAKCAQEA" + nl + "AbCdEfGhIjKlMnOp" + nl + "-----END RSA PRIVATE KEY-----" + nl + "after"
+        assert_eq(redact_pem(doc), "before" + nl + "[REDACTED]" + nl + "after", "block collapsed to one line")
+        let cert = "before" + nl + "-----BEGIN CERTIFICATE-----" + nl + "MIIBszCCAVmgAwIBAgI" + nl + "-----END CERTIFICATE-----" + nl + "after"
+        assert_eq(redact_pem(cert), cert, "certificate passes through")
+        let unclosed = "before" + nl + "-----BEGIN EC PRIVATE KEY-----" + nl + "MHQCAQEEIABCD" + nl + "trailing"
+        assert_eq(redact_pem(unclosed), "before" + nl + "[REDACTED]", "unclosed block drops the rest")
+        assert_eq(redact_pem("plain text"), "plain text", "no block passthrough")
+    })
+
+    suite_test(s, "pipeline: order and interaction", || {
+        let nl = str.chr(10)
+        assert_eq(redact_text("password = \"alice@example.com\""), "password = \"[REDACTED]\"", "assignment wins over email")
+        assert_eq(redact_text("Bearer 0123456789abcdef0123456789abcdef"), "[REDACTED]", "bearer wins over hex")
+        assert_eq(redact_text("mail alice@example.com, key AKIAIOSFODNN7EXAMPLE"), "mail [REDACTED], key [REDACTED]", "two shapes on one line")
+        assert_eq(redact_text("clean line" + nl + "another clean line"), "clean line" + nl + "another clean line", "clean multi-line passthrough")
+        let doc = "-----BEGIN PRIVATE KEY-----" + nl + "0123456789abcdef0123456789abcdef" + nl + "-----END PRIVATE KEY-----"
+        assert_eq(redact_text(doc), "[REDACTED]", "pem body not double-redacted")
+    })
+
+    suite_run(s, "redact", "")
+}

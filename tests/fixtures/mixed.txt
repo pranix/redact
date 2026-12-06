@@ -1,0 +1,9 @@
+starting up
+user bob@example.org logged in
+password = "hunter2"
+listening on port 8080
+-----BEGIN EC PRIVATE KEY-----
+MHQCAQEEIABCD
+-----END EC PRIVATE KEY-----
+sha 0123456789abcdef0123456789abcdef0123
+clean line at the end
